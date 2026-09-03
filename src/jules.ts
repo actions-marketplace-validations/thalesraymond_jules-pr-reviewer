@@ -1,147 +1,164 @@
 import * as core from "@actions/core";
-import { jules } from "@google/jules-sdk";
+import type { SourceInput } from "@google/jules-sdk";
+import { runSession } from "./session.js";
 import { ReviewResult } from "./types.js";
+import { getErrorMessage, isAuthError, QuotaExceededError } from "./errors.js";
+import { logStructured } from "./logging.js";
 
 export async function runJulesReview(
   apiKey: string,
   prompt: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  source: any,
+  source: SourceInput,
   timeoutMinutes: number
 ): Promise<{ reviewResult: ReviewResult | null; sessionId: string }> {
-  const customJules = jules.with({ apiKey });
+  let firstSessionId = "";
 
-  core.info("Creating Jules review session…");
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const outcome = await runSession({
+      apiKey,
+      prompt,
+      source,
+      title: "Code Review",
+      timeoutMinutes,
+    });
 
-  const session = await customJules.session({
-    prompt,
-    source,
-    requireApproval: false,
-    autoPr: false,
-  });
-  core.info(`Jules session: ${session.id}`);
+    if (outcome.kind === "creation_failed") {
+      throw outcome.error;
+    }
 
-  await waitUntilSessionReady(session);
+    if (outcome.kind === "review") {
+      return {
+        reviewResult: outcome.reviewResult,
+        sessionId: outcome.sessionId,
+      };
+    }
 
-  const reviewMessage = await pollForReview(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    session as any,
-    timeoutMinutes * 60 * 1000
-  );
-  core.info(`Collected review (${reviewMessage.length} chars)`);
-
-  if (!reviewMessage) {
-    return { reviewResult: null, sessionId: session.id };
+    // Timeout on this attempt
+    if (attempt === 1) {
+      core.info(
+        `Jules session ${outcome.sessionId} timed out. Retrying with a fresh session…`
+      );
+      core.info(
+        JSON.stringify({
+          event: "jules_retry",
+          failedSessionId: outcome.sessionId,
+          attempt: 1,
+        })
+      );
+      firstSessionId = outcome.sessionId;
+    } else {
+      core.error(
+        `Jules did not respond: session ${firstSessionId} and retry session ${outcome.sessionId} both timed out within ${timeoutMinutes} minutes each.`
+      );
+      return { reviewResult: null, sessionId: outcome.sessionId };
+    }
   }
 
-  let reviewResult: ReviewResult;
-  try {
-    reviewResult = parseJulesResponse(reviewMessage);
-  } catch (err) {
-    core.error(`Failed to parse Jules response: ${err}`);
+  // Unreachable — loop always returns or throws, but TypeScript needs it
+  throw new Error("Unexpected: retry loop exhausted without returning");
+}
+
+export interface AgenticReviewResult {
+  reviewResult: ReviewResult | null;
+  sessionId: string;
+  fallback: boolean;
+  fallbackReason?: "session_creation_failed" | "timeout";
+}
+
+export async function runAgenticReview(
+  apiKey: string,
+  prompt: string,
+  source: SourceInput,
+  timeoutMinutes: number,
+  actualChangedFiles?: string[]
+): Promise<AgenticReviewResult> {
+  const outcome = await runSession({
+    apiKey,
+    prompt,
+    source,
+    title: "Code Review (Agentic)",
+    timeoutMinutes,
+  });
+
+  if (outcome.kind === "creation_failed") {
+    if (outcome.error instanceof QuotaExceededError) {
+      // Don't fall back to prompt mode — quota is exhausted, that session
+      // would fail the same way. Fail fast with an actionable error.
+      throw outcome.error;
+    }
+    const msg = getErrorMessage(outcome.error);
+    core.warning(`Agentic session creation failed: ${msg}`);
+    logStructured("agentic_fallback", {
+      reason: "session_creation_failed",
+      error: msg,
+    });
     return {
-      reviewResult: {
-        summary:
-          "Jules returned an invalid response that could not be parsed. No valid code review comments are present.",
-        verdict: "comment",
-        resolvedCommentIds: [],
-        newComments: [],
-      },
-      sessionId: session.id,
+      reviewResult: null,
+      sessionId: "",
+      fallback: true,
+      fallbackReason: "session_creation_failed",
     };
   }
 
-  return { reviewResult, sessionId: session.id };
-}
+  if (outcome.kind === "timeout") {
+    core.info(`Agentic session ${outcome.sessionId} timed out.`);
+    logStructured("agentic_fallback", { reason: "timeout" });
+    return {
+      reviewResult: null,
+      sessionId: outcome.sessionId,
+      fallback: true,
+      fallbackReason: "timeout",
+    };
+  }
 
-function parseJulesResponse(message: string): ReviewResult {
-  const jsonMatch = message.match(/```json\n([\s\S]*?)\n```/);
-  if (jsonMatch) {
-    try {
-      return JSON.parse(jsonMatch[1]) as ReviewResult;
-    } catch {
-      // fallback
+  // changedFiles verification — informational only. A mismatch between the
+  // files Jules reports and the actual changed files is logged and surfaced
+  // to the user, but never triggers a fallback or a retry.
+  if (actualChangedFiles) {
+    const reported = outcome.reviewResult.changedFiles ?? [];
+    const result = verifyChangedFiles(reported, actualChangedFiles);
+
+    if (!result.ok) {
+      core.warning(
+        `changedFiles mismatch: ${result.reason} (reported: ${reported.length}, actual: ${actualChangedFiles.length})`
+      );
+      logStructured("verification_mismatch", {
+        tier: result.reason,
+        reportedCount: reported.length,
+        actualCount: actualChangedFiles.length,
+      });
+    } else if (reported.length > actualChangedFiles.length) {
+      logStructured("verification_mismatch", {
+        tier: "extra_only",
+        reportedCount: reported.length,
+        actualCount: actualChangedFiles.length,
+      });
     }
   }
-  // Try parsing the whole message if no codeblocks
-  try {
-    return JSON.parse(message) as ReviewResult;
-  } catch (e) {
-    throw new Error("Failed to parse Jules response as JSON", { cause: e });
-  }
+
+  return {
+    reviewResult: outcome.reviewResult,
+    sessionId: outcome.sessionId,
+    fallback: false,
+  };
 }
 
-async function waitUntilSessionReady(session: {
-  id: string;
-  info: () => Promise<unknown>;
-}): Promise<void> {
-  const maxAttempts = 20;
-  let delay = 2000;
-  for (let i = 0; i < maxAttempts; i++) {
-    try {
-      await session.info();
-      core.info(`Session ${session.id} is ready after ${i + 1} attempt(s).`);
-      return;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (isAuthError(msg)) {
-        throw new Error(
-          `Jules API rejected request (${msg}). Check JULES_API_KEY is valid.`,
-          { cause: err }
-        );
-      }
-      if (!msg.includes("404")) {
-        throw new Error(`Jules session.info() failed: ${msg}`, { cause: err });
-      }
-      core.info(`Session not yet ready (attempt ${i + 1}/${maxAttempts})…`);
-      await new Promise((r) => setTimeout(r, delay));
-      delay = Math.min(delay * 1.5, 15000);
-    }
+function verifyChangedFiles(
+  reported: string[],
+  actual: string[]
+): { ok: true } | { ok: false; reason: "empty" | "partial" } {
+  if (reported.length === 0) {
+    return { ok: false, reason: "empty" };
   }
-  throw new Error("Session did not become ready within timeout.");
-}
 
-async function pollForReview(
-  session: {
-    id: string;
-    hydrate: () => Promise<number>;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    history: () => AsyncIterable<any>;
-  },
-  timeoutMs: number
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  let attempt = 0;
-  while (Date.now() < deadline) {
-    attempt++;
-    try {
-      await session.hydrate();
-      let last = "";
-      for await (const a of session.history()) {
-        if (a.type === "agentMessaged") last = a.message;
-      }
-      if (last) {
-        core.info(`Got agentMessaged on attempt ${attempt}.`);
-        return last;
-      }
-      core.info(`No agentMessaged yet (attempt ${attempt})…`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (isAuthError(msg)) {
-        throw new Error(
-          `Jules API rejected request (${msg}). Check JULES_API_KEY is valid.`,
-          { cause: err }
-        );
-      }
-      core.info(`hydrate/history error (attempt ${attempt}): ${msg}`);
-    }
-    await new Promise((r) => setTimeout(r, 20_000));
+  const reportedSet = new Set(reported);
+  const missingActual = actual.some((f) => !reportedSet.has(f));
+
+  if (missingActual) {
+    return { ok: false, reason: "partial" };
   }
-  return "";
-}
 
-export function isAuthError(msg: string): boolean {
-  return /\b(?:401|403)\b/.test(msg);
+  return { ok: true };
 }
 
 export function wrapPermissionError(
@@ -149,11 +166,11 @@ export function wrapPermissionError(
   needed: string,
   op: string
 ): Error {
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = getErrorMessage(err);
   if (isAuthError(msg) || msg.includes("Resource not accessible")) {
     return new Error(
       `${op} failed with 403. The github_token likely lacks ${needed}. Add to your workflow:\n` +
-        "    permissions:\n      pull-requests: write\n      contents: read\n      statuses: write\n" +
+        "    permissions:\n      pull-requests: write\n      contents: read\n      checks: write\n" +
         `(original: ${msg})`
     );
   }

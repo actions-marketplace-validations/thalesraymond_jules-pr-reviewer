@@ -1,52 +1,103 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
-import { FailOn, Verdict } from "./types.js";
+import {
+  FailOn,
+  Verdict,
+  Severity,
+  ReviewComment,
+  ReviewResult,
+  ReviewCoverage,
+  ReviewOutputs,
+  CheckRunAnnotation,
+} from "./types.js";
 import {
   fetchDiff,
   loadRulesFromBase,
   fetchOpenThreads,
   resolveThreads,
-  submitReview,
-  setStatus,
+  createCheckRun,
+  finalizeCheckRun,
 } from "./github.js";
-import { runJulesReview, wrapPermissionError } from "./jules.js";
+import { submitReview } from "./submission.js";
+import {
+  runJulesReview,
+  runAgenticReview,
+  wrapPermissionError,
+} from "./jules.js";
 import { buildReviewPrompt } from "./prompt.js";
+import {
+  parseListInput,
+  parseIgnoredPaths,
+  filterDiff,
+  extractChangedFilePaths,
+} from "./filtering.js";
+import {
+  shouldIgnoreTitle,
+  shouldIgnoreAuthor,
+  evaluateLabelPolicy,
+} from "./ignore.js";
+import { filterCommentsBySeverity, hasFindingsAtOrAbove } from "./severity.js";
+import { preparePromptDiff, buildPostedCoverageNote } from "./coverage.js";
+import { filterCommentsByStrictness } from "./strictness.js";
+import {
+  getErrorMessage,
+  classifyFailure,
+  timeoutExitSummary,
+} from "./errors.js";
+import { loadConfig } from "./config.js";
+import { loadPerPathRules } from "./pathRules.js";
+import { logStructured, setReviewOutputs } from "./logging.js";
 
 const COMMENT_MARKER = "<!-- jules-pr-reviewer -->";
-const VALID_FAIL_ON: FailOn[] = ["never", "blocking", "any"];
+
+const SKIPPED_OUTPUTS: ReviewOutputs = {
+  verdict: "skipped",
+  issues_count: 0,
+  high_issues_count: 0,
+  warning_issues_count: 0,
+  info_issues_count: 0,
+};
+
+function skipReview(message: string): void {
+  core.info(message);
+  setReviewOutputs(SKIPPED_OUTPUTS);
+}
+
+function failWithConfigError(reason: string): void {
+  logStructured("review_failed", {
+    reason,
+    stage: "config",
+    kind: "config",
+  });
+  core.setFailed(reason);
+}
 
 async function run(): Promise<void> {
-  const apiKey = core.getInput("jules_api_key", { required: true });
-  core.setSecret(apiKey);
+  const reviewStartTime = Date.now();
 
-  const token = core.getInput("github_token", { required: true });
-  core.setSecret(token);
-  const failOnRaw = core.getInput("fail_on");
-  if (!VALID_FAIL_ON.includes(failOnRaw as FailOn)) {
-    core.setFailed(
-      `Invalid fail_on: "${failOnRaw}". Must be one of: ${VALID_FAIL_ON.join(", ")}.`
-    );
+  try {
+    core.setSecret(core.getInput("jules_api_key"));
+    core.setSecret(core.getInput("github_token"));
+  } catch {
+    // Ignore if not present, loadConfig will fail appropriately.
+  }
+
+  const configResult = loadConfig(core);
+  if (!configResult.ok) {
+    failWithConfigError(configResult.error);
     return;
   }
-  const failOn = failOnRaw as FailOn;
-  const skipDrafts = core.getBooleanInput("skip_drafts");
-  const skipForks = core.getBooleanInput("skip_forks");
-  const bypassLabel = core.getInput("bypass_label");
-  const statusContext = core.getInput("status_context");
-  const extraInstructions = core.getInput("extra_instructions");
-  const rulesFilePath = core.getInput("rules_file");
-  const timeoutMinutesRaw = core.getInput("timeout_minutes") || "30";
-  const timeoutMinutes = Math.max(1, parseInt(timeoutMinutesRaw, 10) || 30);
+  const config = configResult.config;
 
   const ctx = github.context;
   if (ctx.eventName === "pull_request_target") {
-    core.setFailed(
+    failWithConfigError(
       "pull_request_target is not supported — it runs with base-repo write tokens and exposes the action to prompt-injection via attacker-controlled diffs. Use on: pull_request instead."
     );
     return;
   }
   if (ctx.eventName !== "pull_request") {
-    core.setFailed(
+    failWithConfigError(
       `Unsupported event: ${ctx.eventName}. Use on: pull_request.`
     );
     return;
@@ -54,7 +105,7 @@ async function run(): Promise<void> {
 
   const pr = ctx.payload.pull_request;
   if (!pr) {
-    core.setFailed("No pull_request payload found.");
+    failWithConfigError("No pull_request payload found.");
     return;
   }
 
@@ -65,38 +116,82 @@ async function run(): Promise<void> {
   const baseSha: string = pr.base.sha;
   const isDraft: boolean = !!pr.draft;
   const isFork: boolean = pr.head.repo?.full_name !== `${owner}/${repo}`;
-  const labels: string[] = (pr.labels || []).map(
-    (l: { name: string }) => l.name
+
+  // Emit review_started
+  logStructured("review_started", {
+    repoOwner: owner,
+    repoName: repo,
+    prNumber,
+    headSha,
+  });
+
+  // ⚡ Bolt: Optimize bypass label check to stop iterating early and prevent wasteful `.map` array allocation
+  const hasBypassLabel = (pr.labels || []).some(
+    (l: { name: string }) => l.name === config.bypassLabel
   );
 
-  const octokit = github.getOctokit(token);
+  if (isDraft && config.skipDrafts) {
+    skipReview("Skipping draft PR.");
+    return;
+  }
+  if (isFork && config.skipForks) {
+    skipReview("Skipping fork PR (skip_forks=true).");
+    return;
+  }
+  if (hasBypassLabel) {
+    skipReview(
+      `Bypass label "${config.bypassLabel}" present — skipping review.`
+    );
+    return;
+  }
 
-  if (isDraft && skipDrafts) {
-    core.info("Skipping draft PR.");
-    return;
-  }
-  if (isFork && skipForks) {
-    core.info("Skipping fork PR (skip_forks=true).");
-    return;
-  }
-  if (labels.includes(bypassLabel)) {
-    core.info(`Bypass label "${bypassLabel}" present — skipping review.`);
+  const ignoreTitleKeywords = parseListInput(config.ignoreTitleKeywords);
+  if (shouldIgnoreTitle(pr.title || "", ignoreTitleKeywords)) {
+    skipReview(
+      "PR title matches an ignore_title_keywords entry — skipping review."
+    );
     return;
   }
 
+  const ignoreAuthors = parseListInput(config.ignoreAuthors);
+  if (shouldIgnoreAuthor(pr.user?.login, ignoreAuthors)) {
+    skipReview(
+      `PR author "${pr.user?.login}" is in ignore_authors — skipping review.`
+    );
+    return;
+  }
+
+  const reviewLabels = parseListInput(config.reviewLabels);
+  if (reviewLabels.length > 0) {
+    const labelDecision = evaluateLabelPolicy(pr.labels, reviewLabels);
+    if (!labelDecision.evaluable) {
+      core.warning(
+        labelDecision.reason ??
+          "review_labels cannot be evaluated for this event — continuing the review."
+      );
+    } else if (labelDecision.skip) {
+      skipReview(
+        labelDecision.reason ?? "review_labels matched — skipping review."
+      );
+      return;
+    }
+  }
+
+  // ⚡ Bolt: Delay instantiating the Octokit client until after early returns (draft/fork/bypass) to save memory
+  const octokit = github.getOctokit(config.token);
+
+  let checkRunId: number | undefined;
   try {
     try {
-      await setStatus(
+      checkRunId = await createCheckRun(
         octokit,
         owner,
         repo,
-        headSha,
-        statusContext,
-        "pending",
-        "Jules is reviewing this PR…"
+        config.statusContext,
+        headSha
       );
     } catch (err) {
-      throw wrapPermissionError(err, "statuses:write", "createCommitStatus");
+      throw wrapPermissionError(err, "checks:write", "createCheckRun");
     }
 
     // Determine the base SHA for incremental diffing
@@ -110,66 +205,146 @@ async function run(): Promise<void> {
       core.info(`Reviewing full PR diff from ${baseShaForDiff} to ${headSha}`);
     }
 
-    const diff = await fetchDiff(
-      octokit,
-      owner,
-      repo,
-      pr,
-      baseShaForDiff,
-      headSha
-    );
+    // In agentic mode Jules inspects the full base...head diff, so use baseSha
+    // for the changed-file set regardless of synchronize events.
+    const diffBaseForMode =
+      config.diffMode === "agentic" ? baseSha : baseShaForDiff;
 
-    let rulesFromFile: string | undefined;
-    if (rulesFilePath) {
-      rulesFromFile = await loadRulesFromBase(
-        octokit,
-        owner,
-        repo,
-        rulesFilePath,
-        baseSha
+    // ⚡ Bolt: Execute independent GitHub API calls concurrently to reduce overall latency
+    const [diff, rulesFromFile, openThreads] = await Promise.all([
+      fetchDiff(octokit, owner, repo, pr, diffBaseForMode, headSha),
+      config.rulesFilePath
+        ? loadRulesFromBase(octokit, owner, repo, config.rulesFilePath, baseSha)
+        : Promise.resolve(undefined),
+      fetchOpenThreads(octokit, owner, repo, prNumber),
+    ]);
+
+    const filteredDiff = filterDiff(
+      diff,
+      parseIgnoredPaths(config.ignoredPaths)
+    );
+    const changedFiles = extractChangedFilePaths(filteredDiff);
+    const perPathRules = config.rulesDirectory
+      ? await loadPerPathRules(
+          octokit,
+          owner,
+          repo,
+          config.rulesDirectory,
+          baseSha,
+          changedFiles
+        )
+      : [];
+
+    let reviewResult: ReviewResult | null = null;
+    let sessionId = "";
+    let reviewCoverage: ReviewCoverage | undefined;
+
+    if (config.diffMode === "agentic") {
+      const isLarge = filteredDiff.length > config.largePrThreshold;
+      const largePrCoverage: ReviewCoverage | undefined = isLarge
+        ? { isLarge: true, totalFiles: new Set(changedFiles).size }
+        : undefined;
+
+      const agenticPrompt = buildReviewPrompt({
+        mode: "agentic",
+        repoFullName: `${owner}/${repo}`,
+        prNumber,
+        prTitle: pr.title || "",
+        prBody: pr.body || "",
+        baseSha,
+        headSha,
+        ignoredPaths: config.ignoredPaths,
+        extraInstructions: config.extraInstructions,
+        rulesFromFile,
+        perPathRules,
+        openThreads,
+        dedupe: config.dedupe,
+        strictness: config.strictness,
+        largePrCoverage,
+      });
+
+      const agentic = await runAgenticReview(
+        config.apiKey,
+        agenticPrompt,
+        { github: `${owner}/${repo}`, baseBranch: pr.head.ref },
+        config.timeoutMinutes,
+        changedFiles
       );
+      sessionId = agentic.sessionId;
+
+      if (!agentic.fallback) {
+        reviewResult = agentic.reviewResult;
+        if (reviewResult?.changedFiles) {
+          core.info(
+            `Jules reported reviewing ${reviewResult.changedFiles.length} files: ${JSON.stringify(reviewResult.changedFiles)}`
+          );
+        }
+      }
     }
 
-    const { text: diffText, truncatedNote } = truncateDiff(diff, 80_000);
+    if (reviewResult === null) {
+      const prepared = preparePromptDiff(
+        filteredDiff,
+        config.largePrThreshold,
+        config.largePrStrategy
+      );
+      reviewCoverage = prepared.coverage;
 
-    const openThreads = await fetchOpenThreads(octokit, owner, repo, prNumber);
+      const prompt = buildReviewPrompt({
+        mode: "prompt",
+        repoFullName: `${owner}/${repo}`,
+        prNumber,
+        prTitle: pr.title || "",
+        prBody: pr.body || "",
+        diff: prepared.diff,
+        diffTruncatedNote: prepared.diffTruncatedNote,
+        largePrCoverage: prepared.coverage,
+        extraInstructions: config.extraInstructions,
+        rulesFromFile,
+        perPathRules,
+        openThreads,
+        dedupe: config.dedupe,
+        strictness: config.strictness,
+      });
 
-    const prompt = buildReviewPrompt({
-      repoFullName: `${owner}/${repo}`,
-      prNumber,
-      prTitle: pr.title || "",
-      prBody: pr.body || "",
-      diff: diffText,
-      diffTruncatedNote: truncatedNote,
-      extraInstructions: extraInstructions || undefined,
-      rulesFromFile,
-      openThreads,
-    });
-
-    const { reviewResult, sessionId } = await runJulesReview(
-      apiKey,
-      prompt,
-      { github: `${owner}/${repo}`, baseBranch: pr.base.ref },
-      timeoutMinutes
-    );
+      const julesApiCallStart = Date.now();
+      const promptResult = await runJulesReview(
+        config.apiKey,
+        prompt,
+        { github: `${owner}/${repo}`, baseBranch: pr.base.ref },
+        config.timeoutMinutes
+      );
+      const julesApiDuration = Date.now() - julesApiCallStart;
+      logStructured("jules_api_called", {
+        success: true,
+        duration: julesApiDuration,
+      });
+      reviewResult = promptResult.reviewResult;
+      sessionId = promptResult.sessionId;
+    }
 
     if (!reviewResult) {
-      await setStatus(
-        octokit,
-        owner,
-        repo,
-        headSha,
-        statusContext,
-        "error",
-        "Jules did not return a valid review in time"
-      );
+      await finalizeCheckRun(octokit, owner, repo, checkRunId!, "failure", {
+        title: "Jules Review",
+        summary: timeoutExitSummary(config.timeoutMinutes),
+      });
+      logStructured("review_failed", {
+        reason: "No valid review returned",
+        stage: "timeout",
+        kind: "timeout",
+      });
       core.setFailed(
-        `Jules returned no review message within ${timeoutMinutes} minutes.`
+        `Jules returned no review message within ${config.timeoutMinutes} minutes.`
       );
       return;
     }
 
-    const { verdict, summary, resolvedCommentIds, newComments } = reviewResult;
+    const { verdict, summary, resolvedCommentIds, newComments, unparseable } =
+      reviewResult;
+    const reportedComments = filterCommentsByStrictness(
+      filterCommentsBySeverity(newComments || [], config.minSeverityToReport),
+      config.strictness
+    );
 
     // Resolve threads that the LLM identified as fixed
     if (resolvedCommentIds && resolvedCommentIds.length > 0) {
@@ -182,8 +357,38 @@ async function run(): Promise<void> {
       }
     }
 
+    // Compute issue counts before building the review body
+    const highCount = reportedComments.filter(
+      (c) => c.severity === "High"
+    ).length;
+    const warningCount = reportedComments.filter(
+      (c) => c.severity === "Warning"
+    ).length;
+    const infoCount = reportedComments.filter(
+      (c) => c.severity === "Info"
+    ).length;
+
     // Prepare body for the PR review
-    const finalBody = `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${summary}\n\n---\n_Session: \`${sessionId}\`_`;
+    const coverageNote = buildPostedCoverageNote(reviewCoverage);
+    const countsLine =
+      reportedComments.length === 0
+        ? "No findings reported."
+        : `**Findings:** ${reportedComments.length} (${highCount} High, ${warningCount} Warning, ${infoCount} Info)`;
+    const finalBody = `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${summary}${
+      coverageNote ? `\n\n${coverageNote}` : ""
+    }\n\n${countsLine}\n\n---\n_Session: \`${sessionId}\`_`;
+
+    const commentsForReview: ReviewComment[] = reportedComments.map((c) => {
+      const copy = { ...c };
+      if (!config.enableSuggestions) {
+        delete copy.suggestion;
+        delete copy.startLine;
+      }
+      return copy;
+    });
+
+    const reviewEvent: "COMMENT" | "APPROVE" =
+      config.enableApprove && verdict === "approve" ? "APPROVE" : "COMMENT";
 
     await submitReview(
       octokit,
@@ -192,77 +397,166 @@ async function run(): Promise<void> {
       prNumber,
       headSha,
       finalBody,
-      newComments || []
+      commentsForReview,
+      reviewEvent
     );
 
-    const { state, description } = statusFromVerdict(verdict, failOn);
-    await setStatus(
-      octokit,
-      owner,
-      repo,
-      headSha,
-      statusContext,
-      state,
-      description
-    );
+    logStructured("review_submitted", {
+      verdict,
+      sessionId,
+      commentCount: reportedComments.length,
+    });
 
-    core.info(`Verdict: ${verdict}. Status check: ${state}.`);
+    const { conclusion, description } = unparseable
+      ? {
+          conclusion: "failure" as const,
+          description:
+            "Jules returned a response that could not be parsed as a review.",
+        }
+      : config.blockOn
+        ? conclusionFromFindings(reportedComments, config.blockOn)
+        : conclusionFromVerdict(verdict, config.failOn);
+    const annotations = buildAnnotations(reportedComments);
+    await finalizeCheckRun(octokit, owner, repo, checkRunId!, conclusion, {
+      title: "Jules Review",
+      summary: description,
+      ...(annotations.length > 0 ? { annotations } : {}),
+    });
+
+    const reviewDuration = Date.now() - reviewStartTime;
+    setReviewOutputs({
+      verdict: verdict as "approve" | "comment" | "block",
+      issues_count: reportedComments.length,
+      high_issues_count: highCount,
+      warning_issues_count: warningCount,
+      info_issues_count: infoCount,
+      session_id: sessionId,
+    });
+
+    logStructured("review_completed", {
+      verdict,
+      issuesCount: reportedComments.length,
+      highIssues: highCount,
+      warningIssues: warningCount,
+      infoIssues: infoCount,
+      sessionId,
+      duration: reviewDuration,
+      ...(reviewCoverage
+        ? {
+            coverage: {
+              reviewedFiles: reviewCoverage.reviewedFiles,
+              totalFiles: reviewCoverage.totalFiles,
+              excludedCount: (reviewCoverage.excludedFiles ?? []).length,
+            },
+          }
+        : {}),
+    });
+
+    core.info(`Verdict: ${verdict}. Check run conclusion: ${conclusion}.`);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    core.error(`Review failed: ${msg}`);
+    const failure = classifyFailure(err);
+    core.error(`Review failed: ${failure.message}`);
 
-    await setStatus(
-      octokit,
-      owner,
-      repo,
-      headSha,
-      statusContext,
-      "error",
-      truncate(msg, 140)
-    ).catch(() => {});
-    core.setFailed(`Jules PR review failed: ${msg}`);
+    logStructured("review_failed", {
+      reason: failure.message,
+      stage: failure.stage,
+      kind: failure.kind,
+    });
+
+    setReviewOutputs({
+      verdict: "skipped",
+      issues_count: 0,
+      high_issues_count: 0,
+      warning_issues_count: 0,
+      info_issues_count: 0,
+    });
+
+    if (checkRunId !== undefined) {
+      await finalizeCheckRun(octokit, owner, repo, checkRunId, "failure", {
+        title: "Jules Review",
+        summary: failure.summary,
+      }).catch(() => {});
+    }
+    core.setFailed(`Jules PR review failed: ${failure.message}`);
   }
-}
-
-function truncateDiff(
-  diff: string,
-  maxChars: number
-): { text: string; truncatedNote?: string } {
-  if (diff.length <= maxChars) return { text: diff };
-  const text = diff.slice(0, maxChars);
-  return {
-    text,
-    truncatedNote: `The diff was truncated: original ${diff.length} chars, kept first ${maxChars}. Some changes are not visible in the diff above; your review of the visible portion should state this caveat.`,
-  };
 }
 
 export function truncate(s: string, max: number): string {
   return s.length <= max ? s : s.slice(0, max - 1) + "…";
 }
 
-function statusFromVerdict(
+export function conclusionFromVerdict(
   verdict: Verdict,
   failOn: FailOn
-): { state: "success" | "failure"; description: string } {
+): { conclusion: "success" | "failure"; description: string } {
+  if (!["approve", "comment", "block"].includes(verdict)) {
+    return {
+      conclusion: "failure",
+      description: "Invalid review verdict",
+    };
+  }
+
   if (failOn === "never") {
     return {
-      state: "success",
+      conclusion: "success",
       description: `Review complete (verdict: ${verdict})`,
     };
   }
   if (failOn === "any") {
     return verdict === "approve"
-      ? { state: "success", description: "Approved" }
-      : { state: "failure", description: `Review verdict: ${verdict}` };
+      ? { conclusion: "success", description: "Approved" }
+      : { conclusion: "failure", description: `Review verdict: ${verdict}` };
   }
   return verdict === "block"
-    ? { state: "failure", description: "Blocking issues found" }
+    ? { conclusion: "failure", description: "Blocking issues found" }
     : {
-        state: "success",
+        conclusion: "success",
         description: `Review complete (verdict: ${verdict})`,
       };
 }
 
+export function conclusionFromFindings(
+  comments: ReviewComment[],
+  blockOn: Severity
+): { conclusion: "success" | "failure"; description: string } {
+  return hasFindingsAtOrAbove(comments, blockOn)
+    ? {
+        conclusion: "failure",
+        description: `Findings at or above ${blockOn.toLowerCase()} severity found`,
+      }
+    : {
+        conclusion: "success",
+        description: `No findings at or above ${blockOn.toLowerCase()} severity`,
+      };
+}
+
+const MAX_ANNOTATIONS = 50;
+
+function severityToAnnotationLevel(
+  severity: ReviewComment["severity"]
+): CheckRunAnnotation["annotationLevel"] {
+  switch (severity) {
+    case "High":
+      return "failure";
+    case "Warning":
+      return "warning";
+    case "Info":
+      return "notice";
+  }
+}
+
+export function buildAnnotations(
+  comments: ReviewComment[]
+): CheckRunAnnotation[] {
+  return comments.slice(0, MAX_ANNOTATIONS).map((c) => ({
+    path: c.file,
+    startLine: c.startLine ?? c.line,
+    endLine: c.line,
+    annotationLevel: severityToAnnotationLevel(c.severity),
+    message: c.message,
+  }));
+}
+
 run().catch((err) => {
-  core.setFailed(err instanceof Error ? err.message : String(err));
+  core.setFailed(getErrorMessage(err));
 });

@@ -1,6 +1,6 @@
 {
   "name": "jules-pr-reviewer",
-  "version": "1.2.0",
+  "version": "1.7.0",
   "private": true,
   "description": "GitHub Action that uses Google Jules to review pull requests and post review comments.",
   "scripts": {
@@ -12,6 +12,8 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "evaluate:mock": "tsx scripts/evaluate.ts --mode mock --cases eval/cases",
+    "evaluate:live": "tsx scripts/evaluate.ts --mode live --cases eval/cases",
     "prepare": "husky",
     "commit": "git add . && cz"
   },
@@ -29,24 +31,26 @@
   "dependencies": {
     "@actions/core": "^3.0.1",
     "@actions/github": "^9.1.1",
-    "@google/jules-sdk": "^0.2.0"
+    "@google/jules-sdk": "^0.2.0",
+    "minimatch": "^10.2.6"
   },
   "devDependencies": {
-    "@commitlint/cli": "^21.0.2",
-    "@commitlint/config-conventional": "^21.0.2",
+    "@commitlint/cli": "^21.2.2",
+    "@commitlint/config-conventional": "^21.2.2",
     "@eslint/js": "^10.0.1",
-    "@types/node": "^26.0.0",
-    "@vercel/ncc": "^0.44.0",
-    "@vitest/coverage-v8": "^4.1.8",
+    "@types/node": "^26.2.0",
+    "@vercel/ncc": "^0.45.0",
+    "@vitest/coverage-v8": "^4.1.10",
     "commitizen": "^4.3.2",
     "cz-conventional-changelog": "^3.3.0",
-    "eslint": "^10.5.0",
+    "eslint": "^10.8.1",
     "eslint-config-prettier": "^10.1.8",
     "husky": "^9.1.7",
-    "prettier": "^3.8.4",
+    "prettier": "^3.9.6",
+    "tsx": "^4.23.12",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.61.1",
-    "vitest": "^4.1.8"
+    "typescript-eslint": "^8.68.0",
+    "vitest": "^4.1.10"
   },
   "config": {
     "commitizen": {

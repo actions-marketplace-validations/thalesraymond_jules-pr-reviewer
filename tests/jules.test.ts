@@ -1,336 +1,265 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   runJulesReview,
-  isAuthError,
+  runAgenticReview,
   wrapPermissionError,
 } from "../src/jules.js";
-import { jules } from "@google/jules-sdk";
+import { QuotaExceededError } from "../src/errors.js";
+import { runSession } from "../src/session.js";
 import * as core from "@actions/core";
 
 vi.mock("@actions/core");
 
-const mockSessionWithHistory = (historyEvents: any[]) => {
+vi.mock("../src/session.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/session.js")>();
   return {
-    id: "test-session-id",
-    info: vi.fn().mockResolvedValue({}),
-    hydrate: vi.fn().mockResolvedValue(1),
-    history: async function* () {
-      for (const event of historyEvents) {
-        yield event;
-      }
-    },
+    ...actual,
+    runSession: vi.fn(),
   };
+});
+
+const mockedRunSession = vi.mocked(runSession);
+
+const source = { github: "owner/repo", baseBranch: "main" };
+
+const reviewResult = {
+  summary: "Looks good",
+  verdict: "approve" as const,
+  resolvedCommentIds: [],
+  newComments: [],
 };
 
-describe("jules.ts", () => {
+describe("runJulesReview", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.useFakeTimers();
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
+  it("returns the review when the session succeeds", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "review",
+      reviewResult,
+      sessionId: "s1",
+    });
+
+    const result = await runJulesReview("api-key", "prompt", source, 30);
+
+    expect(result).toEqual({ reviewResult, sessionId: "s1" });
+    expect(mockedRunSession).toHaveBeenCalledTimes(1);
   });
 
-  describe("runJulesReview", () => {
-    it("returns null if no reviewMessage is collected", async () => {
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi.fn().mockResolvedValue(mockSessionWithHistory([])),
-      });
-      (jules as any).with = mockJulesWith;
+  it("retries once when the first session times out", async () => {
+    mockedRunSession
+      .mockResolvedValueOnce({ kind: "timeout", sessionId: "s-timeout" })
+      .mockResolvedValueOnce({ kind: "review", reviewResult, sessionId: "s2" });
 
-      const promise = runJulesReview("api-key", "prompt", {}, 1);
+    const result = await runJulesReview("api-key", "prompt", source, 30);
 
-      // Fast-forward to timeout
-      await vi.advanceTimersByTimeAsync(60 * 1000 + 1000);
+    expect(result.sessionId).toBe("s2");
+    expect(mockedRunSession).toHaveBeenCalledTimes(2);
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining("Retrying with a fresh session")
+    );
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining('"event":"jules_retry"')
+    );
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining('"failedSessionId":"s-timeout"')
+    );
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining('"attempt":1')
+    );
+  });
 
-      const result = await promise;
-      expect(result).toEqual({
-        reviewResult: null,
-        sessionId: "test-session-id",
-      });
+  it("returns null when both attempts time out", async () => {
+    mockedRunSession
+      .mockResolvedValueOnce({ kind: "timeout", sessionId: "s1" })
+      .mockResolvedValueOnce({ kind: "timeout", sessionId: "s2" });
+
+    const result = await runJulesReview("api-key", "prompt", source, 30);
+
+    expect(result.reviewResult).toBeNull();
+    expect(result.sessionId).toBe("s2");
+    expect(mockedRunSession).toHaveBeenCalledTimes(2);
+    expect(core.error).toHaveBeenCalledWith(
+      expect.stringContaining("session s1 and retry session s2")
+    );
+  });
+
+  it("rethrows when session creation fails", async () => {
+    const boom = new Error("creation exploded");
+    mockedRunSession.mockResolvedValue({
+      kind: "creation_failed",
+      sessionId: "",
+      error: boom,
     });
 
-    it("returns parsed review result", async () => {
-      const reviewText =
-        '```json\n{"summary": "test", "verdict": "approve"}\n```';
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi
-          .fn()
-          .mockResolvedValue(
-            mockSessionWithHistory([
-              { type: "agentMessaged", message: reviewText },
-            ])
-          ),
-      });
-      (jules as any).with = mockJulesWith;
+    await expect(
+      runJulesReview("api-key", "prompt", source, 30)
+    ).rejects.toThrow("creation exploded");
+  });
+});
 
-      const result = await runJulesReview("api-key", "prompt", {}, 1);
-      expect(result).toEqual({
-        reviewResult: { summary: "test", verdict: "approve" },
-        sessionId: "test-session-id",
-      });
+describe("runAgenticReview", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("returns a session_creation_failed fallback when creation fails", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "creation_failed",
+      sessionId: "",
+      error: new Error("boom"),
     });
 
-    it("returns parsed review result without markdown blocks", async () => {
-      const reviewText = '{"summary": "test2", "verdict": "approve"}';
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi
-          .fn()
-          .mockResolvedValue(
-            mockSessionWithHistory([
-              { type: "agentMessaged", message: reviewText },
-            ])
-          ),
-      });
-      (jules as any).with = mockJulesWith;
+    const result = await runAgenticReview("api-key", "prompt", source, 30);
 
-      const result = await runJulesReview("api-key", "prompt", {}, 1);
-      expect(result).toEqual({
-        reviewResult: { summary: "test2", verdict: "approve" },
-        sessionId: "test-session-id",
-      });
+    expect(result).toEqual({
+      reviewResult: null,
+      sessionId: "",
+      fallback: true,
+      fallbackReason: "session_creation_failed",
+    });
+    expect(core.warning).toHaveBeenCalledWith(
+      expect.stringContaining("Agentic session creation failed")
+    );
+  });
+
+  it("throws a quota error instead of falling back when creation hits the session cap", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "creation_failed",
+      sessionId: "",
+      error: new QuotaExceededError(
+        "Jules API quota or rate limit exceeded (status 429). The free tier allows 15 sessions per 24 hours."
+      ),
     });
 
-    it("handles parsing failure", async () => {
-      const reviewText = "invalid json";
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi
-          .fn()
-          .mockResolvedValue(
-            mockSessionWithHistory([
-              { type: "agentMessaged", message: reviewText },
-            ])
-          ),
-      });
-      (jules as any).with = mockJulesWith;
+    await expect(
+      runAgenticReview("api-key", "prompt", source, 30)
+    ).rejects.toThrow("15 sessions per 24 hours");
+    expect(core.warning).not.toHaveBeenCalled();
+  });
 
-      const result = await runJulesReview("api-key", "prompt", {}, 1);
-      expect(result).toEqual({
-        reviewResult: {
-          summary:
-            "Jules returned an invalid response that could not be parsed. No valid code review comments are present.",
-          verdict: "comment",
-          resolvedCommentIds: [],
-          newComments: [],
-        },
-        sessionId: "test-session-id",
-      });
-      expect(core.error).toHaveBeenCalled();
-    });
+  it("returns a timeout fallback when the session times out", async () => {
+    mockedRunSession.mockResolvedValue({ kind: "timeout", sessionId: "s1" });
 
-    it("handles JSON parse error when block format is invalid fallback", async () => {
-      const reviewText = "```json\ninvalid\n```";
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi
-          .fn()
-          .mockResolvedValue(
-            mockSessionWithHistory([
-              { type: "agentMessaged", message: reviewText },
-            ])
-          ),
-      });
-      (jules as any).with = mockJulesWith;
+    const result = await runAgenticReview("api-key", "prompt", source, 30);
 
-      const result = await runJulesReview("api-key", "prompt", {}, 1);
-      expect(result).toEqual({
-        reviewResult: {
-          summary:
-            "Jules returned an invalid response that could not be parsed. No valid code review comments are present.",
-          verdict: "comment",
-          resolvedCommentIds: [],
-          newComments: [],
-        },
-        sessionId: "test-session-id",
-      });
-      expect(core.error).toHaveBeenCalled();
-    });
-
-    it("fails immediately when session.info() fails with non-auth, non-404 error", async () => {
-      const sessionInfoMock = vi
-        .fn()
-        .mockRejectedValueOnce(new Error("500 server error"));
-
-      const mockSession = mockSessionWithHistory([
-        {
-          type: "agentMessaged",
-          message: '{"summary":"test","verdict":"approve"}',
-        },
-      ]);
-      mockSession.info = sessionInfoMock;
-
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi.fn().mockResolvedValue(mockSession),
-      });
-      (jules as any).with = mockJulesWith;
-
-      await expect(runJulesReview("api-key", "prompt", {}, 1)).rejects.toThrow(
-        "Jules session.info() failed: 500 server error"
-      );
-    });
-
-    it("retries when session.info() fails with 404 string error", async () => {
-      const sessionInfoMock = vi
-        .fn()
-        .mockRejectedValueOnce("404 Not found")
-        .mockResolvedValueOnce({});
-
-      const mockSession = mockSessionWithHistory([
-        {
-          type: "agentMessaged",
-          message: '{"summary":"test","verdict":"approve"}',
-        },
-      ]);
-      mockSession.info = sessionInfoMock;
-
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi.fn().mockResolvedValue(mockSession),
-      });
-      (jules as any).with = mockJulesWith;
-
-      const promise = runJulesReview("api-key", "prompt", {}, 1);
-      await vi.advanceTimersByTimeAsync(2000);
-
-      await promise;
-      expect(sessionInfoMock).toHaveBeenCalledTimes(2);
-    });
-
-    it("fails when session.info() throws auth error", async () => {
-      const mockSession = mockSessionWithHistory([]);
-      mockSession.info = vi
-        .fn()
-        .mockRejectedValue(new Error("401 Unauthorized"));
-
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi.fn().mockResolvedValue(mockSession),
-      });
-      (jules as any).with = mockJulesWith;
-
-      await expect(runJulesReview("api-key", "prompt", {}, 1)).rejects.toThrow(
-        "Jules API rejected request (401 Unauthorized). Check JULES_API_KEY is valid."
-      );
-    });
-
-    it("fails when session.info() fails max attempts", async () => {
-      const mockSession = mockSessionWithHistory([]);
-      mockSession.info = vi.fn().mockRejectedValue(new Error("404 not found"));
-
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi.fn().mockResolvedValue(mockSession),
-      });
-      (jules as any).with = mockJulesWith;
-
-      const promise = expect(
-        runJulesReview("api-key", "prompt", {}, 1)
-      ).rejects.toThrow("Session did not become ready within timeout.");
-
-      for (let i = 0; i < 20; i++) {
-        await vi.advanceTimersToNextTimerAsync();
-      }
-
-      await promise;
-    });
-
-    it("handles hydrate failure with string error and non-agentMessaged event", async () => {
-      const hydrateMock = vi
-        .fn()
-        .mockRejectedValueOnce("Timeout")
-        .mockResolvedValueOnce(1);
-
-      const mockSession = mockSessionWithHistory([
-        { type: "thought", message: "thinking" },
-        {
-          type: "agentMessaged",
-          message: '{"summary":"test","verdict":"approve"}',
-        },
-      ]);
-      mockSession.hydrate = hydrateMock;
-
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi.fn().mockResolvedValue(mockSession),
-      });
-      (jules as any).with = mockJulesWith;
-
-      const promise = runJulesReview("api-key", "prompt", {}, 1);
-      await vi.advanceTimersByTimeAsync(20000); // Poll delay
-
-      const result = await promise;
-      expect(result.reviewResult?.verdict).toBe("approve");
-      expect(hydrateMock).toHaveBeenCalledTimes(2);
-    });
-
-    it("fails when hydrate throws auth error", async () => {
-      const mockSession = mockSessionWithHistory([]);
-      mockSession.hydrate = vi
-        .fn()
-        .mockRejectedValue(new Error("403 Forbidden"));
-
-      const mockJulesWith = vi.fn().mockReturnValue({
-        session: vi.fn().mockResolvedValue(mockSession),
-      });
-      (jules as any).with = mockJulesWith;
-
-      const promise = runJulesReview("api-key", "prompt", {}, 1);
-      await expect(promise).rejects.toThrow(
-        "Jules API rejected request (403 Forbidden). Check JULES_API_KEY is valid."
-      );
+    expect(result).toEqual({
+      reviewResult: null,
+      sessionId: "s1",
+      fallback: true,
+      fallbackReason: "timeout",
     });
   });
 
-  describe("isAuthError & wrapPermissionError", () => {
-    it("returns true for 401", () => {
-      expect(isAuthError("status code 401")).toBe(true);
-    });
-    it("returns true for 403", () => {
-      expect(isAuthError("status 403 forbidden")).toBe(true);
-    });
-    it("returns false for other status codes", () => {
-      expect(isAuthError("status 404 not found")).toBe(false);
-      expect(isAuthError("status 500 server error")).toBe(false);
+  it("returns the review with fallback false when the session succeeds", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "review",
+      reviewResult,
+      sessionId: "s1",
     });
 
-    it("wraps 403 error with helpful instructions", () => {
-      const err = new Error("Request failed with status 403");
-      const result = wrapPermissionError(
-        err,
-        "statuses:write",
-        "createCommitStatus"
-      );
-      expect(result.message).toContain("createCommitStatus failed with 403");
-      expect(result.message).toContain("permissions:");
+    const result = await runAgenticReview("api-key", "prompt", source, 30);
+
+    expect(result.fallback).toBe(false);
+    expect(result.sessionId).toBe("s1");
+    expect(result.reviewResult?.verdict).toBe("approve");
+  });
+
+  it("logs empty verification mismatch when no files are reported", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "review",
+      reviewResult: { ...reviewResult, changedFiles: [] },
+      sessionId: "s1",
     });
 
-    it("wraps Resource not accessible error with helpful instructions", () => {
-      const err = new Error("Resource not accessible by integration");
-      const result = wrapPermissionError(
-        err,
-        "statuses:write",
-        "createCommitStatus"
-      );
-      expect(result.message).toContain("createCommitStatus failed with 403");
-      expect(result.message).toContain("permissions:");
+    await runAgenticReview("api-key", "prompt", source, 30, ["src/a.ts"]);
+
+    expect(core.warning).toHaveBeenCalledWith(
+      expect.stringContaining("changedFiles mismatch")
+    );
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining('"event":"verification_mismatch"')
+    );
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining('"tier":"empty"')
+    );
+  });
+
+  it("logs partial verification mismatch when some files are missing", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "review",
+      reviewResult: { ...reviewResult, changedFiles: ["src/a.ts"] },
+      sessionId: "s1",
     });
 
-    it("passes through other Error instances unchanged", () => {
-      const err = new Error("Some other error");
-      const result = wrapPermissionError(
-        err,
-        "statuses:write",
-        "createCommitStatus"
-      );
-      expect(result).toBe(err);
+    await runAgenticReview("api-key", "prompt", source, 30, [
+      "src/a.ts",
+      "src/b.ts",
+    ]);
+
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining('"tier":"partial"')
+    );
+  });
+
+  it("logs extra_only when reported files exceed actual", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "review",
+      reviewResult: {
+        ...reviewResult,
+        changedFiles: ["src/a.ts", "src/b.ts"],
+      },
+      sessionId: "s1",
     });
 
-    it("wraps non-Error objects into an Error", () => {
-      const err = "Just a string error";
-      const result = wrapPermissionError(
-        err,
-        "statuses:write",
-        "createCommitStatus"
-      );
-      expect(result).toBeInstanceOf(Error);
-      expect(result.message).toBe("Just a string error");
+    await runAgenticReview("api-key", "prompt", source, 30, ["src/a.ts"]);
+
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining('"tier":"extra_only"')
+    );
+  });
+
+  it("does not verify changedFiles when none are expected", async () => {
+    mockedRunSession.mockResolvedValue({
+      kind: "review",
+      reviewResult,
+      sessionId: "s1",
     });
+
+    await runAgenticReview("api-key", "prompt", source, 30);
+
+    expect(core.warning).not.toHaveBeenCalled();
+  });
+});
+
+describe("wrapPermissionError", () => {
+  it("wraps 403 error with helpful instructions", () => {
+    const err = new Error("Request failed with status 403");
+    const result = wrapPermissionError(err, "checks:write", "createCheckRun");
+    expect(result.message).toContain("createCheckRun failed with 403");
+    expect(result.message).toContain("permissions:");
+    expect(result.message).toContain("checks: write");
+  });
+
+  it("wraps Resource not accessible error with helpful instructions", () => {
+    const err = new Error("Resource not accessible by integration");
+    const result = wrapPermissionError(err, "checks:write", "createCheckRun");
+    expect(result.message).toContain("createCheckRun failed with 403");
+    expect(result.message).toContain("permissions:");
+    expect(result.message).toContain("checks: write");
+  });
+
+  it("passes through other Error instances unchanged", () => {
+    const err = new Error("Some other error");
+    const result = wrapPermissionError(err, "checks:write", "createCheckRun");
+    expect(result).toBe(err);
+  });
+
+  it("wraps non-Error objects into an Error", () => {
+    const err = "Just a string error";
+    const result = wrapPermissionError(err, "checks:write", "createCheckRun");
+    expect(result).toBeInstanceOf(Error);
+    expect(result.message).toBe("Just a string error");
   });
 });

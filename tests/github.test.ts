@@ -1,13 +1,21 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import * as core from "@actions/core";
 import {
   fetchDiff,
   loadRulesFromBase,
+  listFilesInDirectory,
   resolveThreads,
-  setStatus,
-  submitReview,
+  createCheckRun,
+  finalizeCheckRun,
   fetchOpenThreads,
 } from "../src/github.js";
+
+vi.mock("@actions/core");
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
 
 describe("github.ts", () => {
   it("fetchDiff works with compareCommitsWithBasehead", async () => {
@@ -149,6 +157,129 @@ describe("github.ts", () => {
     expect(rules).toBeUndefined();
   });
 
+  describe("listFilesInDirectory", () => {
+    it("recursively lists files under the directory at the given ref", async () => {
+      const octokit = {
+        rest: {
+          repos: {
+            getContent: vi
+              .fn()
+              .mockImplementation(({ path }: { path: string }) => {
+                if (path === "rules") {
+                  return Promise.resolve({
+                    data: [
+                      { type: "file", path: "rules/src/**.md" },
+                      { type: "file", path: "rules/README.txt" },
+                      { type: "dir", path: "rules/docs" },
+                      { type: "submodule", path: "rules/vendor" },
+                      { type: "symlink", path: "rules/sym" },
+                    ],
+                  });
+                }
+                if (path === "rules/docs") {
+                  return Promise.resolve({
+                    data: [
+                      { type: "file", path: "rules/docs/guides/**.md" },
+                      { type: "file", path: "rules/docs/guide.html" },
+                    ],
+                  });
+                }
+                return Promise.resolve({ data: [] });
+              }),
+          },
+        },
+      } as any;
+
+      const files = await listFilesInDirectory(
+        octokit,
+        "owner",
+        "repo",
+        "rules",
+        "baseSHA"
+      );
+
+      expect(files).toEqual([
+        "rules/src/**.md",
+        "rules/README.txt",
+        "rules/docs/guides/**.md",
+        "rules/docs/guide.html",
+      ]);
+      expect(octokit.rest.repos.getContent).toHaveBeenCalledWith({
+        owner: "owner",
+        repo: "repo",
+        path: "rules",
+        ref: "baseSHA",
+      });
+    });
+
+    it("returns [] and warns when the directory is missing or the API fails", async () => {
+      const octokit = {
+        rest: {
+          repos: {
+            getContent: vi.fn().mockRejectedValue(new Error("Not Found")),
+          },
+        },
+      } as any;
+
+      const files = await listFilesInDirectory(
+        octokit,
+        "owner",
+        "repo",
+        "rules",
+        "baseSHA"
+      );
+
+      expect(files).toEqual([]);
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining("rules")
+      );
+    });
+
+    it("warns and returns [] when the path resolves to a file, not a directory", async () => {
+      const octokit = {
+        rest: {
+          repos: {
+            getContent: vi
+              .fn()
+              .mockResolvedValue({ data: { type: "file", content: "x" } }),
+          },
+        },
+      } as any;
+
+      const files = await listFilesInDirectory(
+        octokit,
+        "owner",
+        "repo",
+        "rules",
+        "baseSHA"
+      );
+
+      expect(files).toEqual([]);
+      expect(core.warning).toHaveBeenCalled();
+    });
+
+    it("returns [] when the directory is empty", async () => {
+      const octokit = {
+        rest: {
+          repos: {
+            getContent: vi.fn().mockResolvedValue({ data: [] }),
+          },
+        },
+      } as any;
+
+      const files = await listFilesInDirectory(
+        octokit,
+        "owner",
+        "repo",
+        "rules",
+        "baseSHA"
+      );
+
+      expect(files).toEqual([]);
+      expect(core.warning).not.toHaveBeenCalled();
+    });
+  });
+
   it("fetchOpenThreads parses graphql response correctly", async () => {
     const octokit = {
       graphql: vi.fn().mockResolvedValue({
@@ -272,97 +403,202 @@ describe("github.ts", () => {
   });
 
   it("resolveThreads handles failures gracefully", async () => {
+    // Fast mock for withRetry delay so we don't hit the 5000ms Vitest timeout
+    vi.useFakeTimers();
+
     const octokit = {
       graphql: vi
         .fn()
         .mockResolvedValueOnce({})
-        .mockRejectedValueOnce(new Error("fail")),
+        .mockRejectedValue(new Error("Request failed with status 500")), // The first thread succeeds, second thread fails and retries
     } as any;
-    await resolveThreads(octokit, ["t1", "t2"]);
-    expect(octokit.graphql).toHaveBeenCalledTimes(2);
+
+    const resolvePromise = resolveThreads(octokit, ["t1", "t2"]);
+
+    // Fast-forward timers to skip the delay in withRetry
+    await vi.runAllTimersAsync();
+
+    await resolvePromise;
+    expect(octokit.graphql).toHaveBeenCalledTimes(5);
+    vi.useRealTimers();
   });
 
-  it("submitReview sends proper payload", async () => {
+  it("resolveThreads does not retry permanent (auth) errors", async () => {
     const octokit = {
-      rest: { pulls: { createReview: vi.fn().mockResolvedValue({}) } },
+      graphql: vi
+        .fn()
+        .mockRejectedValue(new Error("Resource not accessible by integration")),
     } as any;
-    await submitReview(octokit, "owner", "repo", 1, "headSHA", "Summary text", [
-      {
-        file: "a.ts",
-        line: 10,
-        severity: "High",
-        confidence: "High",
-        message: "Msg",
-        promptForAgents: "Fix this issue by doing X",
-      },
-      {
-        file: "b.ts",
-        line: 20,
-        severity: "Warning",
-        confidence: "Medium",
-        message: "Msg2",
-        promptForAgents: "",
-      },
-      {
-        file: "c.ts",
-        line: 30,
-        severity: "Info",
-        confidence: "Low",
-        message: "Msg3",
-        promptForAgents: undefined as any,
-      },
-    ]);
 
-    expect(octokit.rest.pulls.createReview).toHaveBeenCalledWith({
-      owner: "owner",
-      repo: "repo",
-      pull_number: 1,
-      commit_id: "headSHA",
-      event: "COMMENT",
-      body: "Summary text",
-      comments: [
-        {
-          path: "a.ts",
-          line: 10,
-          side: "RIGHT",
-          body: "<!-- jules-inline-comment -->\n**Severity:** 🚨 High | **Confidence:** 🟢 High\n\nMsg\n\n<details>\n<summary>🤖 Prompt for Agents</summary>\n\nFix this issue by doing X\n</details>",
-        },
-        {
-          path: "b.ts",
-          line: 20,
-          side: "RIGHT",
-          body: "<!-- jules-inline-comment -->\n**Severity:** ⚠️ Warning | **Confidence:** 🟡 Medium\n\nMsg2",
-        },
-        {
-          path: "c.ts",
-          line: 30,
-          side: "RIGHT",
-          body: "<!-- jules-inline-comment -->\n**Severity:** ℹ️ Info | **Confidence:** 🔴 Low\n\nMsg3",
-        },
-      ],
-    });
+    await resolveThreads(octokit, ["t1"]);
+    expect(octokit.graphql).toHaveBeenCalledTimes(1);
+    expect(core.warning).toHaveBeenCalled();
   });
 
-  it("setStatus sets commit status", async () => {
+  it("createCheckRun creates a check run and returns the ID", async () => {
     const octokit = {
-      rest: { repos: { createCommitStatus: vi.fn().mockResolvedValue({}) } },
+      rest: {
+        checks: {
+          create: vi.fn().mockResolvedValue({ data: { id: 42 } }),
+        },
+      },
     } as any;
-    await setStatus(
+    const id = await createCheckRun(
       octokit,
       "owner",
       "repo",
-      "sha",
-      "context",
-      "success",
-      "desc"
+      "jules/review",
+      "sha"
     );
-    expect(octokit.rest.repos.createCommitStatus).toHaveBeenCalledWith({
+    expect(id).toBe(42);
+    expect(octokit.rest.checks.create).toHaveBeenCalledWith({
       owner: "owner",
       repo: "repo",
-      sha: "sha",
-      state: "success",
-      context: "context",
-      description: "desc",
+      name: "jules/review",
+      head_sha: "sha",
+      status: "in_progress",
     });
+  });
+
+  it("createCheckRun handles failures gracefully with retries", async () => {
+    vi.useFakeTimers();
+    const octokit = {
+      rest: {
+        checks: {
+          create: vi
+            .fn()
+            .mockRejectedValue(new Error("Request failed with status 500")),
+        },
+      },
+    } as any;
+
+    const createPromise = createCheckRun(
+      octokit,
+      "owner",
+      "repo",
+      "jules/review",
+      "sha"
+    ).catch(() => {});
+
+    await vi.runAllTimersAsync();
+    await createPromise;
+
+    expect(octokit.rest.checks.create).toHaveBeenCalledTimes(4);
+    vi.useRealTimers();
+  });
+
+  it("createCheckRun fails fast on a permanent (auth) error without retries", async () => {
+    const octokit = {
+      rest: {
+        checks: {
+          create: vi
+            .fn()
+            .mockRejectedValue(new Error("Bad credentials status 401")),
+        },
+      },
+    } as any;
+
+    await expect(
+      createCheckRun(octokit, "owner", "repo", "jules/review", "sha")
+    ).rejects.toThrow("Bad credentials status 401");
+    expect(octokit.rest.checks.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("finalizeCheckRun updates a check run with conclusion and output", async () => {
+    const octokit = {
+      rest: {
+        checks: {
+          update: vi.fn().mockResolvedValue({}),
+        },
+      },
+    } as any;
+    await finalizeCheckRun(octokit, "owner", "repo", 42, "success", {
+      title: "Jules Review",
+      summary: "All good",
+      annotations: [
+        {
+          path: "src/a.ts",
+          startLine: 10,
+          endLine: 10,
+          annotationLevel: "warning",
+          message: "Watch out",
+          title: "High severity",
+        },
+      ],
+    });
+    expect(octokit.rest.checks.update).toHaveBeenCalledWith({
+      owner: "owner",
+      repo: "repo",
+      check_run_id: 42,
+      status: "completed",
+      conclusion: "success",
+      output: {
+        title: "Jules Review",
+        summary: "All good",
+        annotations: [
+          {
+            path: "src/a.ts",
+            start_line: 10,
+            end_line: 10,
+            annotation_level: "warning",
+            message: "Watch out",
+            title: "High severity",
+          },
+        ],
+      },
+    });
+  });
+
+  it("finalizeCheckRun works without annotations", async () => {
+    const octokit = {
+      rest: {
+        checks: {
+          update: vi.fn().mockResolvedValue({}),
+        },
+      },
+    } as any;
+    await finalizeCheckRun(octokit, "owner", "repo", 42, "failure", {
+      title: "Jules Review",
+      summary: "Issues found",
+    });
+    expect(octokit.rest.checks.update).toHaveBeenCalledWith({
+      owner: "owner",
+      repo: "repo",
+      check_run_id: 42,
+      status: "completed",
+      conclusion: "failure",
+      output: {
+        title: "Jules Review",
+        summary: "Issues found",
+      },
+    });
+  });
+
+  it("finalizeCheckRun handles failures gracefully with retries", async () => {
+    vi.useFakeTimers();
+    const octokit = {
+      rest: {
+        checks: {
+          update: vi
+            .fn()
+            .mockRejectedValue(new Error("Request failed with status 500")),
+        },
+      },
+    } as any;
+
+    const updatePromise = finalizeCheckRun(
+      octokit,
+      "owner",
+      "repo",
+      42,
+      "success",
+      { title: "T", summary: "S" }
+    ).catch(() => {});
+
+    await vi.runAllTimersAsync();
+    await updatePromise;
+
+    expect(octokit.rest.checks.update).toHaveBeenCalledTimes(4);
+    vi.useRealTimers();
   });
 });

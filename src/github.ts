@@ -1,6 +1,19 @@
 import * as github from "@actions/github";
 import * as core from "@actions/core";
-import { OpenThread, ReviewComment } from "./types.js";
+import { CheckRunAnnotation, OpenThread } from "./types.js";
+import {
+  withRetry,
+  isRetryableGithubError,
+  RetryOptions,
+} from "./resilience.js";
+import { getErrorMessage } from "./errors.js";
+
+const GITHUB_RETRY_OPTIONS: RetryOptions = {
+  maxRetries: 3,
+  initialDelayMs: 1000,
+  maxDelayMs: 5000,
+  shouldRetry: isRetryableGithubError,
+};
 
 export async function fetchDiff(
   octokit: ReturnType<typeof github.getOctokit>,
@@ -21,7 +34,7 @@ export async function fetchDiff(
     if (typeof data === "string") return data;
   } catch (err) {
     core.warning(
-      `compareCommitsWithBasehead failed, falling back to pulls.get: ${String(err)}`
+      `compareCommitsWithBasehead failed, falling back to pulls.get: ${getErrorMessage(err)}`
     );
   }
 
@@ -45,23 +58,86 @@ export async function loadRulesFromBase(
   path: string,
   baseSha: string
 ): Promise<string | undefined> {
-  try {
-    const file = await octokit.rest.repos.getContent({
-      owner,
-      repo,
-      path,
-      ref: baseSha,
-    });
-    if ("content" in file.data && typeof file.data.content === "string") {
-      const content = Buffer.from(file.data.content, "base64").toString("utf8");
-      core.info(`Loaded ${content.length} chars from ${path} at base SHA`);
-      return content;
+  const data = await getContentWithWarning(
+    octokit,
+    owner,
+    repo,
+    path,
+    baseSha,
+    "Failed to load rules from base"
+  );
+  if (
+    data !== undefined &&
+    typeof data === "object" &&
+    data !== null &&
+    "content" in data
+  ) {
+    const { content } = data as { content?: unknown };
+    if (typeof content === "string") {
+      const decoded = Buffer.from(content, "base64").toString("utf8");
+      core.info(`Loaded ${decoded.length} chars from ${path} at base SHA`);
+      return decoded;
     }
-    return undefined;
+  }
+  return undefined;
+}
+
+async function getContentWithWarning(
+  octokit: ReturnType<typeof github.getOctokit>,
+  owner: string,
+  repo: string,
+  path: string,
+  ref: string,
+  warnMessage: string
+): Promise<unknown> {
+  try {
+    const res = await octokit.rest.repos.getContent({ owner, repo, path, ref });
+    return res.data;
   } catch (err) {
-    core.warning(`Failed to load rules from base: ${String(err)}`);
+    core.warning(`${warnMessage}: ${getErrorMessage(err)}`);
     return undefined;
   }
+}
+
+export async function listFilesInDirectory(
+  octokit: ReturnType<typeof github.getOctokit>,
+  owner: string,
+  repo: string,
+  dirPath: string,
+  refSha: string
+): Promise<string[]> {
+  const files: string[] = [];
+
+  const visit = async (dir: string): Promise<void> => {
+    const data = await getContentWithWarning(
+      octokit,
+      owner,
+      repo,
+      dir,
+      refSha,
+      `Failed to list files in ${dir} at ${refSha}`
+    );
+
+    if (data === undefined) {
+      return;
+    }
+
+    if (!Array.isArray(data)) {
+      core.warning(`Expected a directory at ${dir}, but found a file.`);
+      return;
+    }
+
+    for (const entry of data) {
+      if (entry.type === "file" && typeof entry.path === "string") {
+        files.push(entry.path);
+      } else if (entry.type === "dir" && typeof entry.path === "string") {
+        await visit(entry.path);
+      }
+    }
+  };
+
+  await visit(dirPath);
+  return files;
 }
 
 export async function fetchOpenThreads(
@@ -129,15 +205,19 @@ export async function resolveThreads(
 ): Promise<void> {
   for (const id of threadIds) {
     try {
-      await octokit.graphql(
-        `
-        mutation($id: ID!) {
-          resolveReviewThread(input: {threadId: $id}) {
-            thread { isResolved }
+      await withRetry(
+        () =>
+          octokit.graphql(
+            `
+          mutation($id: ID!) {
+            resolveReviewThread(input: {threadId: $id}) {
+              thread { isResolved }
+            }
           }
-        }
-      `,
-        { id }
+        `,
+            { id }
+          ),
+        GITHUB_RETRY_OPTIONS
       );
       core.info(`Resolved thread ${id}`);
     } catch (e) {
@@ -146,70 +226,69 @@ export async function resolveThreads(
   }
 }
 
-export async function submitReview(
+export async function createCheckRun(
   octokit: ReturnType<typeof github.getOctokit>,
   owner: string,
   repo: string,
-  prNumber: number,
-  headSha: string,
-  summary: string,
-  comments: ReviewComment[]
-): Promise<void> {
-  const formattedComments = comments.map((c) => {
-    const severityEmoji =
-      c.severity === "High" ? "🚨" : c.severity === "Warning" ? "⚠️" : "ℹ️";
-    const confidenceEmoji =
-      c.confidence === "High" ? "🟢" : c.confidence === "Medium" ? "🟡" : "🔴";
-
-    let body = `<!-- jules-inline-comment -->
-**Severity:** ${severityEmoji} ${c.severity} | **Confidence:** ${confidenceEmoji} ${c.confidence}
-
-${c.message}`;
-
-    if (c.promptForAgents) {
-      body += `
-
-<details>
-<summary>🤖 Prompt for Agents</summary>
-
-${c.promptForAgents}
-</details>`;
-    }
-
-    return {
-      path: c.file,
-      line: c.line,
-      side: "RIGHT" as const,
-      body,
-    };
-  });
-
-  await octokit.rest.pulls.createReview({
-    owner,
-    repo,
-    pull_number: prNumber,
-    commit_id: headSha,
-    event: "COMMENT",
-    body: summary,
-    comments: formattedComments,
-  });
+  name: string,
+  headSha: string
+): Promise<number> {
+  const result = await withRetry(
+    () =>
+      octokit.rest.checks.create({
+        owner,
+        repo,
+        name,
+        head_sha: headSha,
+        status: "in_progress",
+      }),
+    GITHUB_RETRY_OPTIONS
+  );
+  return result.data.id;
 }
 
-export async function setStatus(
+export interface CheckRunOutput {
+  title: string;
+  summary: string;
+  annotations?: CheckRunAnnotation[];
+}
+
+export async function finalizeCheckRun(
   octokit: ReturnType<typeof github.getOctokit>,
   owner: string,
   repo: string,
-  sha: string,
-  context: string,
-  state: "pending" | "success" | "failure" | "error",
-  description: string
+  checkRunId: number,
+  conclusion: "success" | "failure" | "neutral",
+  output: CheckRunOutput
 ): Promise<void> {
-  await octokit.rest.repos.createCommitStatus({
+  const params: Record<string, unknown> = {
     owner,
     repo,
-    sha,
-    state,
-    context,
-    description,
-  });
+    check_run_id: checkRunId,
+    status: "completed",
+    conclusion,
+    output: {
+      title: output.title,
+      summary: output.summary,
+      ...(output.annotations && output.annotations.length > 0
+        ? {
+            annotations: output.annotations.map((a) => ({
+              path: a.path,
+              start_line: a.startLine,
+              end_line: a.endLine,
+              annotation_level: a.annotationLevel,
+              message: a.message,
+              ...(a.title ? { title: a.title } : {}),
+            })),
+          }
+        : {}),
+    },
+  };
+  await withRetry(
+    () =>
+      octokit.rest.checks.update(
+        params as Parameters<typeof octokit.rest.checks.update>[0]
+      ),
+    GITHUB_RETRY_OPTIONS
+  );
 }
