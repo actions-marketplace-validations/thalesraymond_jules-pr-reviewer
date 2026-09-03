@@ -17,7 +17,7 @@ jobs:
       checks: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.0
       - uses: ./
         with:
           jules_api_key: ${{ secrets.JULES_API_KEY }}
