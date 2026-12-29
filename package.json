@@ -1,13 +1,13 @@
 {
   "name": "jules-pr-reviewer",
-  "version": "1.7.0",
+  "version": "1.9.0",
   "private": true,
   "description": "GitHub Action that uses Google Jules to review pull requests and post review comments.",
   "scripts": {
     "build": "ncc build src/index.ts -o dist --source-map --license licenses.txt",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "coverage": "vitest run --coverage",
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.test.json",
+    "test": "pnpm typecheck && vitest run",
+    "coverage": "pnpm typecheck && vitest run --coverage",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
@@ -35,22 +35,22 @@
     "minimatch": "^10.2.6"
   },
   "devDependencies": {
-    "@commitlint/cli": "^21.2.2",
-    "@commitlint/config-conventional": "^21.2.2",
+    "@commitlint/cli": "^21.2.4",
+    "@commitlint/config-conventional": "^21.2.4",
     "@eslint/js": "^10.0.1",
-    "@types/node": "^26.2.0",
+    "@types/node": "^26.6.5",
     "@vercel/ncc": "^0.45.0",
-    "@vitest/coverage-v8": "^4.1.10",
+    "@vitest/coverage-v8": "^5.0.1",
     "commitizen": "^4.3.2",
     "cz-conventional-changelog": "^3.3.0",
-    "eslint": "^10.8.1",
+    "eslint": "^10.13.0",
     "eslint-config-prettier": "^10.1.8",
     "husky": "^9.1.7",
-    "prettier": "^3.9.6",
-    "tsx": "^4.23.12",
+    "prettier": "^3.9.10",
+    "tsx": "^4.23.15",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.68.0",
-    "vitest": "^4.1.10"
+    "typescript-eslint": "^8.72.0",
+    "vitest": "^5.0.1"
   },
   "config": {
     "commitizen": {
