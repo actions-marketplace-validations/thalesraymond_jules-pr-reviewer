@@ -19,7 +19,7 @@ jobs:
           release-type: node
 
       # If a release was created, we check out the code to update the major tag
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.0
         if: ${{ steps.release.outputs.release_created }}
 
       - name: Update major tag
